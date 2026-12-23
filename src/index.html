@@ -544,7 +544,7 @@
       <span id="statSize">0 Б</span>
     </div>
     <div class="status-group">
-      <span>⌘⇧C — скопіювати файлом · ⌘S — зберегти · ⌘O — відкрити</span>
+      <span>⌘V — вставити з форматуванням · ⌘⇧V — як текст · ⌘⇧C — скопіювати файлом</span>
     </div>
   </footer>
 </div>
@@ -824,6 +824,363 @@
     postNative({ action: 'saveFile', content, filename });
   }
 
+  // --- HTML (Rich Text) -> Clean Markdown Converter ---
+
+  function inspectHtmlFormatting(doc) {
+    const body = doc.body;
+    if (!body) return { hasStructural: false, hasStyled: false };
+
+    const structuralSelector = 'h1,h2,h3,h4,h5,h6,strong,em,i,ul,ol,li,pre,code,blockquote,table,a[href],hr,del,s,strike,img';
+    let hasStructural = Boolean(body.querySelector(structuralSelector));
+
+    // Check <b> tags excluding Google Docs' <b style="font-weight:normal"> wrapper
+    if (!hasStructural) {
+      for (const b of body.querySelectorAll('b')) {
+        const fw = (b.style && b.style.fontWeight || '').toLowerCase();
+        if (fw !== 'normal' && fw !== '400') {
+          hasStructural = true;
+          break;
+        }
+      }
+    }
+
+    // Check inline bold / italic / strikethrough styles on spans/paragraphs
+    let hasStyled = false;
+    for (const el of body.querySelectorAll('[style]')) {
+      const st = el.style;
+      const fw = (st.fontWeight || '').toLowerCase();
+      if (fw === 'bold' || fw === 'bolder' || (parseInt(fw, 10) >= 600)) { hasStyled = true; break; }
+      if ((st.fontStyle || '').toLowerCase() === 'italic') { hasStyled = true; break; }
+      if ((st.textDecoration || '').toLowerCase().includes('line-through')) { hasStyled = true; break; }
+    }
+
+    return { hasStructural, hasStyled };
+  }
+
+  function looksLikeRawMarkdown(text) {
+    if (!text) return false;
+    let score = 0;
+    if (/^\s{0,3}#{1,6}\s+\S/m.test(text)) score += 2;
+    if (/^```[\w-]*/m.test(text)) score += 2;
+    if (/\*\*[^*\n]+\*\*/.test(text)) score += 1;
+    if (/\[[^\]]+\]\(https?:\/\/[^)]+\)/.test(text)) score += 2;
+    if (/^\s*[-*+]\s+\S/m.test(text)) score += 1;
+    return score >= 2;
+  }
+
+  function wrapInlineMarker(content, marker) {
+    if (!content || !content.trim()) return content;
+    const lead = content.match(/^\s*/)[0];
+    const trail = content.match(/\s*$/)[0];
+    const core = content.slice(lead.length, content.length - trail.length);
+    if (!core) return content;
+    return lead + marker + core + marker + trail;
+  }
+
+  function detectCodeLang(preEl, codeEl) {
+    const candidates = [
+      codeEl && codeEl.getAttribute('data-language'),
+      codeEl && codeEl.getAttribute('data-lang'),
+      preEl && preEl.getAttribute('data-language'),
+      preEl && preEl.getAttribute('data-lang'),
+      codeEl && codeEl.className,
+      preEl && preEl.className
+    ].filter(Boolean);
+
+    for (const c of candidates) {
+      const m = String(c).match(/(?:language-|lang-)([a-zA-Z0-9_+#.-]+)/i);
+      if (m) return m[1].toLowerCase();
+    }
+    return '';
+  }
+
+  function extractCodeText(el) {
+    // Clone and strip UI buttons/headers sometimes nested inside chat code blocks
+    const clone = el.cloneNode(true);
+    clone.querySelectorAll('button, [role="button"], .copy-button, .copy-code').forEach(n => n.remove());
+    // Replace <br> with \n inside pre
+    clone.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
+    // Ensure line-wrapper <div>/<p> elements (e.g. Shiki / Monaco / chat code blocks) stay separated by newlines
+    const blocks = Array.from(clone.querySelectorAll('div, p'));
+    for (let i = 0; i < blocks.length - 1; i++) {
+      const b = blocks[i];
+      if (!(b.textContent || '').endsWith('\n')) {
+        b.append('\n');
+      }
+    }
+    return (clone.textContent || '').replace(/\r\n?/g, '\n');
+  }
+
+  function convertTable(tableEl, ctx) {
+    const rows = [];
+    const trList = Array.from(tableEl.querySelectorAll('tr'));
+    for (const tr of trList) {
+      const cells = Array.from(tr.children)
+        .filter(c => c.tagName === 'TH' || c.tagName === 'TD')
+        .map(c => {
+          const inner = childrenToMd(c, { ...ctx, inTable: true })
+            .replace(/\n+/g, ' ')
+            .replace(/\|/g, '\\|')
+            .trim();
+          return inner;
+        });
+      if (cells.length > 0) rows.push(cells);
+    }
+    if (rows.length === 0) return '';
+    const colCount = Math.max(...rows.map(r => r.length));
+    const norm = rows.map(r => {
+      const copy = r.slice();
+      while (copy.length < colCount) copy.push('');
+      return copy;
+    });
+    const header = '| ' + norm[0].join(' | ') + ' |';
+    const sep = '| ' + norm[0].map(() => '---').join(' | ') + ' |';
+    const body = norm.slice(1).map(r => '| ' + r.join(' | ') + ' |');
+    return '\n\n' + [header, sep, ...body].join('\n') + '\n\n';
+  }
+
+  function childrenToMd(node, ctx) {
+    let out = '';
+    for (const child of node.childNodes) {
+      out += nodeToMd(child, ctx);
+    }
+    return out;
+  }
+
+  function nodeToMd(node, ctx) {
+    if (node.nodeType === Node.TEXT_NODE) {
+      let text = node.nodeValue || '';
+      if (ctx.inPre) return text;
+      // Collapse runs of whitespace/newlines from HTML formatting into single spaces
+      text = text.replace(/[\t\r\n]+/g, ' ').replace(/ {2,}/g, ' ');
+      return text;
+    }
+
+    if (node.nodeType !== Node.ELEMENT_NODE) return '';
+
+    const tag = node.tagName.toLowerCase();
+    if (['script', 'style', 'noscript', 'meta', 'link', 'title', 'head', 'svg', 'button'].includes(tag)) {
+      return '';
+    }
+
+    // Headings
+    if (/^h[1-6]$/.test(tag)) {
+      const level = Number(tag[1]);
+      const inner = childrenToMd(node, { ...ctx, inHeading: true }).trim();
+      if (!inner) return '';
+      return `\n\n${'#'.repeat(level)} ${inner}\n\n`;
+    }
+
+    // Code block <pre>
+    if (tag === 'pre') {
+      const codeEl = node.querySelector('code');
+      const lang = detectCodeLang(node, codeEl);
+      let code = extractCodeText(codeEl || node);
+      code = code.replace(/^\n/, '').replace(/\n+$/, '');
+      const fence = code.includes('```') ? '````' : '```';
+      return `\n\n${fence}${lang}\n${code}\n${fence}\n\n`;
+    }
+
+    // Inline code
+    if (tag === 'code') {
+      if (ctx.inPre) return node.textContent || '';
+      const raw = (node.textContent || '').replace(/\r\n?/g, ' ').replace(/\n/g, ' ');
+      if (!raw) return '';
+      if (raw.includes('`')) {
+        return '`` ' + raw + ' ``';
+      }
+      return '`' + raw + '`';
+    }
+
+    // Line break
+    if (tag === 'br') {
+      return ctx.inTable ? ' ' : '\n';
+    }
+
+    // Horizontal rule
+    if (tag === 'hr') {
+      return '\n\n---\n\n';
+    }
+
+    // Bold
+    if (tag === 'strong' || tag === 'b') {
+      const fw = (node.style && node.style.fontWeight || '').toLowerCase();
+      const inner = childrenToMd(node, ctx);
+      if (ctx.inHeading || fw === 'normal' || fw === '400') return inner;
+      return wrapInlineMarker(inner, '**');
+    }
+
+    // Italic
+    if (tag === 'em' || tag === 'i') {
+      const inner = childrenToMd(node, ctx);
+      return wrapInlineMarker(inner, '*');
+    }
+
+    // Strikethrough
+    if (tag === 'del' || tag === 's' || tag === 'strike') {
+      const inner = childrenToMd(node, ctx);
+      return wrapInlineMarker(inner, '~~');
+    }
+
+    // Links
+    if (tag === 'a') {
+      const href = (node.getAttribute('href') || '').trim();
+      const inner = childrenToMd(node, ctx).trim();
+      if (!href || href.startsWith('#') || href.startsWith('javascript:')) {
+        return inner;
+      }
+      if (!inner) return href;
+      if (inner === href) return href;
+      return `[${inner}](${href})`;
+    }
+
+    // Images
+    if (tag === 'img') {
+      const src = (node.getAttribute('src') || '').trim();
+      const alt = (node.getAttribute('alt') || '').trim();
+      if (!src) return alt;
+      return `![${alt}](${src})`;
+    }
+
+    // Blockquote
+    if (tag === 'blockquote') {
+      const inner = childrenToMd(node, ctx).trim();
+      if (!inner) return '';
+      const quoted = inner.split('\n').map(l => (l.trim() ? '> ' + l : '>')).join('\n');
+      return `\n\n${quoted}\n\n`;
+    }
+
+    // Lists
+    if (tag === 'ul' || tag === 'ol') {
+      const isOrdered = tag === 'ol';
+      const start = isOrdered ? (parseInt(node.getAttribute('start') || '1', 10) || 1) : 1;
+      const depth = ctx.listDepth || 0;
+      const indent = '  '.repeat(depth);
+      const items = [];
+      let index = start;
+
+      for (const child of node.children) {
+        if (child.tagName.toLowerCase() !== 'li') continue;
+
+        // Task list checkbox check
+        let checkboxPrefix = '';
+        const firstCheckbox = child.querySelector(':scope > input[type="checkbox"], :scope > p > input[type="checkbox"]');
+        if (firstCheckbox) {
+          checkboxPrefix = firstCheckbox.checked ? '[x] ' : '[ ] ';
+        }
+
+        let itemContent = childrenToMd(child, { ...ctx, listDepth: depth + 1 });
+        // Clean outer newlines of item
+        itemContent = itemContent.replace(/^\n+/, '').replace(/\n+$/, '');
+        if (!itemContent && !checkboxPrefix) continue;
+
+        const bullet = isOrdered ? `${index++}. ` : '- ';
+        const lines = itemContent.split('\n');
+        const firstLine = `${indent}${bullet}${checkboxPrefix}${lines[0].trimStart()}`;
+        const restLines = lines.slice(1).map(l => {
+          if (!l.trim()) return '';
+          // Keep nested list indentation intact
+          if (/^\s*([-*+]|\d+\.)\s/.test(l)) return l;
+          return `${indent}  ${l}`;
+        });
+        items.push([firstLine, ...restLines].join('\n'));
+      }
+
+      if (items.length === 0) return '';
+      return depth === 0 ? `\n\n${items.join('\n')}\n\n` : `\n${items.join('\n')}`;
+    }
+
+    if (tag === 'li') {
+      return childrenToMd(node, ctx);
+    }
+
+    if (tag === 'input') {
+      return '';
+    }
+
+    // Tables
+    if (tag === 'table') {
+      return convertTable(node, ctx);
+    }
+
+    // Paragraphs & block containers
+    if (tag === 'p') {
+      const inner = childrenToMd(node, ctx).trim();
+      if (!inner) return '';
+      return ctx.listDepth > 0 ? `${inner}\n` : `\n\n${inner}\n\n`;
+    }
+
+    // Spans with inline styles (e.g. Notion / Google Docs / Apple Notes)
+    if (tag === 'span') {
+      let inner = childrenToMd(node, ctx);
+      const st = node.style;
+      if (st) {
+        const fw = (st.fontWeight || '').toLowerCase();
+        const isBold = !ctx.inHeading && (fw === 'bold' || fw === 'bolder' || parseInt(fw, 10) >= 600);
+        const isItalic = (st.fontStyle || '').toLowerCase() === 'italic';
+        const isStrike = (st.textDecoration || '').toLowerCase().includes('line-through');
+        if (isBold) inner = wrapInlineMarker(inner, '**');
+        if (isItalic) inner = wrapInlineMarker(inner, '*');
+        if (isStrike) inner = wrapInlineMarker(inner, '~~');
+      }
+      return inner;
+    }
+
+    if (['div', 'section', 'article', 'main', 'header', 'footer', 'aside'].includes(tag)) {
+      const inner = childrenToMd(node, ctx);
+      if (!inner.trim()) return '';
+      // Avoid breaking inline flow if div only holds inline text inside a block
+      const hasBlockChild = Array.from(node.children).some(c =>
+        ['p', 'div', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'ul', 'ol', 'pre', 'blockquote', 'table', 'hr'].includes(c.tagName.toLowerCase())
+      );
+      return hasBlockChild ? `\n${inner}\n` : `\n${inner.trim()}\n`;
+    }
+
+    return childrenToMd(node, ctx);
+  }
+
+  function htmlToMarkdown(html) {
+    const parser = new DOMParser();
+    const doc = parser.parseFromString(html, 'text/html');
+    let md = childrenToMd(doc.body, { listDepth: 0, inPre: false, inHeading: false, inTable: false });
+    // Normalize whitespace & blank lines
+    md = md
+      .replace(/\u00A0/g, ' ')
+      .replace(/[ \t]+\n/g, '\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+    return md;
+  }
+
+  function convertClipboardToMarkdown(html, plain) {
+    if (html && html.trim()) {
+      const parser = new DOMParser();
+      const doc = parser.parseFromString(html, 'text/html');
+      const { hasStructural, hasStyled } = inspectHtmlFormatting(doc);
+      // Real structural HTML (from chats, browsers, Notion, etc.) always converts.
+      // Inline-style-only HTML (like VS Code syntax-highlighted copy) converts only if plain isn't raw Markdown.
+      if (hasStructural || (hasStyled && !looksLikeRawMarkdown(plain))) {
+        const converted = htmlToMarkdown(html);
+        if (converted) {
+          return { text: converted, convertedFromHtml: true };
+        }
+      }
+    }
+    return { text: plain || '', convertedFromHtml: false };
+  }
+
+  function insertTextPreservingUndo(text) {
+    editor.focus();
+    // execCommand('insertText') integrates cleanly with native Cmd+Z undo stack in WKWebView
+    const ok = document.execCommand && document.execCommand('insertText', false, text);
+    if (!ok) {
+      const start = editor.selectionStart;
+      const end = editor.selectionEnd;
+      editor.setRangeText(text, start, end, 'end');
+    }
+    updateAll();
+  }
+
   // Expose hooks for native menu bar shortcuts
   window.triggerCopyAsFile = copyAsFile;
   window.triggerSaveFile = saveFile;
@@ -857,13 +1214,52 @@
       filenameManuallyEdited = true;
       updateAll();
       showToast(`Відкрито «${filenameInput.value}»`, 'info');
+    } else if (event === 'nativePaste') {
+      const plain = payload.text || '';
+      const html = payload.html || '';
+      const plainOnly = Boolean(payload.plainOnly);
+
+      // If filename input is focused, paste plain text into it
+      if (document.activeElement === filenameInput) {
+        const cleanName = plain.replace(/[\r\n]+/g, ' ');
+        const ok = document.execCommand && document.execCommand('insertText', false, cleanName);
+        if (!ok) {
+          const s = filenameInput.selectionStart;
+          const e = filenameInput.selectionEnd;
+          filenameInput.setRangeText(cleanName, s, e, 'end');
+        }
+        filenameInput.dispatchEvent(new Event('input'));
+        return;
+      }
+
+      const res = plainOnly
+        ? { text: plain, convertedFromHtml: false }
+        : convertClipboardToMarkdown(html, plain);
+
+      if (!res.text) {
+        showToast('Буфер обміну не містить тексту', 'error');
+        return;
+      }
+      insertTextPreservingUndo(res.text);
+      if (res.convertedFromHtml) {
+        showToast('Форматування збережено (HTML → Markdown)', 'success');
+      } else if (plainOnly) {
+        showToast('Вставлено без форматування', 'info');
+      }
     } else if (event === 'pastedText') {
-      if (payload.text) {
-        editor.value = payload.text;
+      const res = convertClipboardToMarkdown(payload.html || '', payload.text || '');
+      if (res.text) {
+        editor.focus();
+        editor.select();
+        insertTextPreservingUndo(res.text);
         filenameManuallyEdited = false;
         updateAll();
-        editor.focus();
-        showToast('Текст вставлено з буфера обміну', 'info');
+        showToast(
+          res.convertedFromHtml
+            ? 'Вставлено зі збереженням форматування (HTML → MD)'
+            : 'Текст вставлено з буфера обміну',
+          res.convertedFromHtml ? 'success' : 'info'
+        );
       } else {
         showToast('Буфер обміну не містить тексту', 'error');
       }
@@ -872,6 +1268,20 @@
 
   // Events
   editor.addEventListener('input', updateAll);
+
+  // Intercept Cmd+V rich-text paste and convert HTML -> Markdown automatically
+  editor.addEventListener('paste', (e) => {
+    const cd = e.clipboardData;
+    if (!cd) return;
+    const html = cd.getData('text/html') || '';
+    const plain = cd.getData('text/plain') || '';
+    const res = convertClipboardToMarkdown(html, plain);
+    if (res.convertedFromHtml) {
+      e.preventDefault();
+      insertTextPreservingUndo(res.text);
+      showToast('Форматування збережено (HTML → Markdown)', 'success');
+    }
+  });
 
   // Support Tab indentation inside editor
   editor.addEventListener('keydown', (e) => {

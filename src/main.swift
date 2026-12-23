@@ -157,6 +157,35 @@ final class MainWindowController: NSWindowController, WKScriptMessageHandler, WK
         webView.evaluateJavaScript("window.triggerSaveFile && window.triggerSaveFile()")
     }
 
+    func readClipboardPayload() -> [String: Any] {
+        let pb = NSPasteboard.general
+        let text = pb.string(forType: .string) ?? ""
+        var html = pb.string(forType: .html) ?? ""
+        if html.isEmpty, let rtfData = pb.data(forType: .rtf),
+           let attr = try? NSAttributedString(
+               data: rtfData,
+               options: [.documentType: NSAttributedString.DocumentType.rtf],
+               documentAttributes: nil
+           ),
+           let htmlData = try? attr.data(
+               from: NSRange(location: 0, length: attr.length),
+               documentAttributes: [.documentType: NSAttributedString.DocumentType.html]
+           ),
+           let converted = String(data: htmlData, encoding: .utf8) {
+            html = converted
+        }
+        return [
+            "text": text,
+            "html": html
+        ]
+    }
+
+    func triggerPasteFromMenu(plainOnly: Bool) {
+        var payload = readClipboardPayload()
+        payload["plainOnly"] = plainOnly
+        sendToJS(event: "nativePaste", payload: payload)
+    }
+
     func triggerOpenDialog() {
         let panel = NSOpenPanel()
         panel.allowedContentTypes = [
@@ -253,8 +282,7 @@ final class MainWindowController: NSWindowController, WKScriptMessageHandler, WK
             triggerOpenDialog()
 
         case "pasteText":
-            let text = NSPasteboard.general.string(forType: .string) ?? ""
-            sendToJS(event: "pastedText", payload: ["text": text])
+            sendToJS(event: "pastedText", payload: readClipboardPayload())
 
         case "copyText":
             let text = body["content"] as? String ?? ""
@@ -315,6 +343,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         mainController?.triggerOpenDialog()
     }
 
+    @objc private func menuPasteFormatted() {
+        mainController?.triggerPasteFromMenu(plainOnly: false)
+    }
+
+    @objc private func menuPastePlain() {
+        mainController?.triggerPasteFromMenu(plainOnly: true)
+    }
+
     private func setupMainMenu() {
         let mainMenu = NSMenu()
 
@@ -368,7 +404,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         editMenu.addItem(.separator())
         editMenu.addItem(withTitle: "Вирізати", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
         editMenu.addItem(withTitle: "Копіювати", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-        editMenu.addItem(withTitle: "Вставити", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+
+        let pasteItem = NSMenuItem(title: "Вставити", action: #selector(menuPasteFormatted), keyEquivalent: "v")
+        pasteItem.target = self
+        editMenu.addItem(pasteItem)
+
+        let pastePlainItem = NSMenuItem(title: "Вставити без форматування", action: #selector(menuPastePlain), keyEquivalent: "v")
+        pastePlainItem.keyEquivalentModifierMask = [.command, .shift]
+        pastePlainItem.target = self
+        editMenu.addItem(pastePlainItem)
+
         editMenu.addItem(withTitle: "Виділити все", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
 
         // Window Menu
