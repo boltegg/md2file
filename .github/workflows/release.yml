@@ -33,7 +33,7 @@ jobs:
 
   build-macos:
     needs: meta
-    runs-on: macos-15
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - name: Build Universal macOS app (arm64 + x86_64)
