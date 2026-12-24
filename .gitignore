@@ -1,3 +1,9 @@
 .DS_Store
 .build/
 *.app/
+dist-linux/
+platforms/windows/bin/
+platforms/windows/obj/
+*.zip
+*.tar.gz
+*.deb

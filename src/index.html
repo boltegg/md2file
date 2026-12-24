@@ -496,13 +496,13 @@
     </div>
 
     <div class="toolbar-right">
-      <button class="btn btn-icon" id="btnOpen" title="Відкрити файл (⌘O)">
+      <button class="btn btn-icon" id="btnOpen" title="Відкрити файл">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
         </svg>
       </button>
 
-      <button class="btn" id="btnSave" title="Зберегти як .md файл (⌘S)">
+      <button class="btn" id="btnSave" title="Зберегти як .md файл">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/>
           <polyline points="17 21 17 13 7 13 7 21"/>
@@ -511,7 +511,7 @@
         Зберегти
       </button>
 
-      <button class="btn btn-primary" id="btnCopyFile" title="Скопіювати як .md файл у буфер обміну (⌘⇧C)">
+      <button class="btn btn-primary" id="btnCopyFile" title="Скопіювати як .md файл у буфер обміну">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
           <path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/>
           <polyline points="14 2 14 8 20 8"/>
@@ -519,7 +519,7 @@
           <path d="M9 15l3 3 3-3"/>
         </svg>
         <span id="copyBtnLabel">Скопіювати файлом</span>
-        <span class="btn-kbd">⌘⇧C</span>
+        <span class="btn-kbd" id="copyBtnKbd">⌘⇧C</span>
       </button>
     </div>
   </header>
@@ -544,7 +544,7 @@
       <span id="statSize">0 Б</span>
     </div>
     <div class="status-group">
-      <span>⌘V — вставити з форматуванням · ⌘⇧V — як текст · ⌘⇧C — скопіювати файлом</span>
+      <span id="shortcutHints">⌘V — вставити з форматуванням · ⌘⇧V — як текст · ⌘⇧C — скопіювати файлом</span>
     </div>
   </footer>
 </div>
@@ -581,9 +581,28 @@
   let toastTimer = null;
   let copyResetTimer = null;
 
+  const isMac = /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent || '');
+  const MOD_LABEL = isMac ? '⌘' : 'Ctrl+';
+  const PASTE_HINT = isMac ? '⌘V' : 'Ctrl+V';
+
+  // Adapt UI keyboard hints for macOS vs Windows/Linux
+  const copyBtnKbd = document.getElementById('copyBtnKbd');
+  const shortcutHints = document.getElementById('shortcutHints');
+  if (!isMac) {
+    if (copyBtnKbd) copyBtnKbd.textContent = 'Ctrl+Shift+C';
+    if (shortcutHints) shortcutHints.textContent = 'Ctrl+V — вставити з форматуванням · Ctrl+Shift+V — як текст · Ctrl+Shift+C — скопіювати файлом';
+    editor.placeholder = editor.placeholder.replace(/⌘⇧C/g, 'Ctrl+Shift+C').replace(/⌘V/g, 'Ctrl+V');
+  }
+
   function postNative(payload) {
+    // macOS WKWebView & Linux WebKit2GTK
     if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.md2file) {
       window.webkit.messageHandlers.md2file.postMessage(payload);
+      return true;
+    }
+    // Windows WebView2
+    if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === 'function') {
+      window.chrome.webview.postMessage(payload);
       return true;
     }
     return false;
@@ -1196,7 +1215,7 @@
           btnCopyFile.classList.remove('copied');
           copyBtnLabel.textContent = 'Скопіювати файлом';
         }, 1800);
-        showToast(`Файл «${payload.filename}» у буфері — натисніть ⌘V`, 'success');
+        showToast(`Файл «${payload.filename}» у буфері — натисніть ${PASTE_HINT}`, 'success');
       } else {
         showToast(payload.error || 'Помилка копіювання файлу', 'error');
       }
@@ -1307,14 +1326,23 @@
   btnOpen.addEventListener('click', () => postNative({ action: 'openFile' }));
   btnPaste.addEventListener('click', () => postNative({ action: 'pasteText' }));
 
-  // Fallback keyboard shortcuts (works across Latin and Ukrainian layouts via e.code)
+  // Cross-platform keyboard shortcuts (works across Latin and Ukrainian layouts via e.code)
   window.addEventListener('keydown', (e) => {
-    if (e.metaKey && e.shiftKey && e.code === 'KeyC') {
+    const mod = isMac ? e.metaKey : e.ctrlKey;
+    if (!mod || e.altKey) return;
+    if (e.shiftKey && e.code === 'KeyC') {
       e.preventDefault();
       copyAsFile();
-    } else if (e.metaKey && !e.shiftKey && e.code === 'KeyS') {
+    } else if (!e.shiftKey && e.code === 'KeyS') {
       e.preventDefault();
       saveFile();
+    } else if (!e.shiftKey && e.code === 'KeyO') {
+      e.preventDefault();
+      postNative({ action: 'openFile' });
+    } else if (!isMac && e.shiftKey && e.code === 'KeyV') {
+      // Plain text paste on Windows/Linux
+      e.preventDefault();
+      postNative({ action: 'pastePlain' });
     }
   });
   btnClear.addEventListener('click', () => {

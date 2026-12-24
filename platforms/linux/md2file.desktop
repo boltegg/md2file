@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=MD2File
+Comment=Markdown editor with one-click Copy as .md File
+Exec=md2file %f
+Icon=md2file
+Terminal=false
+Categories=Utility;TextEditor;Office;
+MimeType=text/markdown;text/x-markdown;text/plain;
+StartupWMClass=md2file
